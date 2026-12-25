@@ -38,6 +38,7 @@ requires-python = ">= 3.10"
 dynamic = ["version"]
 dependencies = [
     "salt>=3006",
+    "neo4j>=5.5",
 ]
 
 [project.readme]
