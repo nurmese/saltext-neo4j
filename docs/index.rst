@@ -1,5 +1,5 @@
-``saltext-neo4j``: Integrate Salt with Salt Extension for Neo4j
-===============================================================
+``saltext-neo4j``: Integrate Salt with Neo4j
+============================================
 
 Salt Extension for interacting with Neo4j
 

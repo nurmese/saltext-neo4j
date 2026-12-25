@@ -8,7 +8,7 @@ coc_contact: ''
 copyright_begin: 2026
 deploy_docs: rolling
 docs_url: https://salt-extensions.github.io/saltext-neo4j/
-integration_name: Salt Extension for Neo4j
+integration_name: Neo4j
 license: apache
 loaders:
   - module

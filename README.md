@@ -1,4 +1,4 @@
-# Salt Extension for Salt Extension for Neo4j
+# Salt Extension for Neo4j
 
 Salt Extension for interacting with Neo4j
 
@@ -82,7 +82,7 @@ without writing code:
 You can also contribute by:
 
 * Writing blog posts
-* Sharing your experiences using Salt + Salt Extension for Neo4j
+* Sharing your experiences using Salt + Neo4j
   on social media
 * Giving talks at conferences
 * Publishing videos
