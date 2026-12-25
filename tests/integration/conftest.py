@@ -55,6 +55,7 @@ def neo4j_container(salt_factories):  # pragma: no cover
             "environment": {"NEO4J_AUTH": f"{NEO4J_USER}/{NEO4J_PASSWORD}"},
         },
     )
+
     # Neo4j accepts connections long after the container process started,
     # so wait until the driver can connect.
     def _wait_ready(timeout_seconds=120):

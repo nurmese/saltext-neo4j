@@ -9,6 +9,7 @@ Salt Extension for interacting with Neo4j
   :hidden:
 
   topics/installation
+  topics/usage
 
 .. toctree::
   :maxdepth: 2

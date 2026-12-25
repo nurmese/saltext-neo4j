@@ -1,0 +1,1 @@
+Added ``constraint_*`` and ``index_*`` functions to the ``neo4j`` execution module, and the ``neo4j.constraint_present``, ``neo4j.constraint_absent``, ``neo4j.index_present`` and ``neo4j.index_absent`` states.

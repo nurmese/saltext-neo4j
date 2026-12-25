@@ -6,6 +6,7 @@ from unittest.mock import patch
 import pytest
 from neo4j import RoutingControl
 from neo4j.exceptions import AuthError
+from neo4j.exceptions import Neo4jError
 from neo4j.exceptions import ServiceUnavailable
 from salt.exceptions import CommandExecutionError
 from salt.exceptions import SaltInvocationError
@@ -203,3 +204,258 @@ def test_query_wraps_driver_errors(driver):
     with pytest.raises(CommandExecutionError, match="Neo4j query failed: down"):
         neo4j_module.query("RETURN 1")
     driver.close.assert_called_once()
+
+
+def _cypher(driver):
+    return driver.execute_query.call_args.args[0]
+
+
+def test_query_error_uses_code_and_message(driver):
+    class SyntaxProblem(Neo4jError):
+        code = "Neo.ClientError.Statement.SyntaxError"
+        message = "Invalid input ''"
+
+    driver.execute_query.side_effect = SyntaxProblem()
+    with pytest.raises(CommandExecutionError) as exc:
+        neo4j_module.query("RETURN")
+    assert str(exc.value) == (
+        "Neo4j query failed: Neo.ClientError.Statement.SyntaxError: Invalid input ''"
+    )
+
+
+@pytest.mark.parametrize(
+    "identifier,expected",
+    (("Person", "`Person`"), ("we`ird", "`we``ird`"), ("a b", "`a b`")),
+)
+def test_quote(identifier, expected):
+    assert neo4j_module._quote(identifier, "x") == expected
+
+
+@pytest.mark.parametrize("identifier", (None, "", 5, "a\x00b"))
+def test_quote_invalid(identifier):
+    with pytest.raises(SaltInvocationError, match="'x' must be a non-empty string"):
+        neo4j_module._quote(identifier, "x")
+
+
+@pytest.mark.parametrize(
+    "kwargs,expected",
+    (
+        (
+            {},
+            "CREATE CONSTRAINT `c` IF NOT EXISTS FOR (e:`Person`) REQUIRE (e.`email`) IS UNIQUE",
+        ),
+        (
+            {"properties": ["a", "b"], "type": "key"},
+            "CREATE CONSTRAINT `c` IF NOT EXISTS FOR (e:`Person`) "
+            "REQUIRE (e.`a`, e.`b`) IS NODE KEY",
+        ),
+        (
+            {"type": "not_null"},
+            "CREATE CONSTRAINT `c` IF NOT EXISTS FOR (e:`Person`) REQUIRE e.`email` IS NOT NULL",
+        ),
+        (
+            {"entity": "relationship", "label": "KNOWS", "properties": "since"},
+            "CREATE CONSTRAINT `c` IF NOT EXISTS FOR ()-[e:`KNOWS`]-() "
+            "REQUIRE (e.`since`) IS UNIQUE",
+        ),
+        (
+            {"entity": "relationship", "label": "KNOWS", "properties": "since", "type": "key"},
+            "CREATE CONSTRAINT `c` IF NOT EXISTS FOR ()-[e:`KNOWS`]-() "
+            "REQUIRE (e.`since`) IS RELATIONSHIP KEY",
+        ),
+    ),
+)
+def test_constraint_create(driver, kwargs, expected):
+    args = {"name": "c", "label": "Person", "properties": "email"}
+    args.update(kwargs)
+    assert neo4j_module.constraint_create(**args) is True
+    assert _cypher(driver) == expected
+    driver.close.assert_called_once()
+
+
+def test_constraint_create_escapes_identifiers(driver):
+    neo4j_module.constraint_create("c`; DROP", "La`bel", "pro`p")
+    assert _cypher(driver) == (
+        "CREATE CONSTRAINT `c``; DROP` IF NOT EXISTS FOR (e:`La``bel`) "
+        "REQUIRE (e.`pro``p`) IS UNIQUE"
+    )
+
+
+@pytest.mark.parametrize(
+    "kwargs,match",
+    (
+        ({"type": "bogus"}, "'type' must be one of"),
+        ({"entity": "graph"}, "'entity' must be either"),
+        ({"properties": []}, "'properties' must be"),
+        ({"properties": ["a", "b"], "type": "not_null"}, "exactly one property"),
+        ({"label": ""}, "'label' must be"),
+    ),
+)
+def test_constraint_create_invalid(driver, kwargs, match):
+    args = {"name": "c", "label": "Person", "properties": "email"}
+    args.update(kwargs)
+    with pytest.raises(SaltInvocationError, match=match):
+        neo4j_module.constraint_create(**args)
+    driver.execute_query.assert_not_called()
+
+
+def test_constraint_drop(driver):
+    assert neo4j_module.constraint_drop("c") is True
+    assert _cypher(driver) == "DROP CONSTRAINT `c` IF EXISTS"
+
+
+def test_constraint_list_normalizes(driver):
+    driver.execute_query.return_value = (
+        [
+            _record(
+                {
+                    "name": "u",
+                    "type": "UNIQUENESS",
+                    "entityType": "NODE",
+                    "labelsOrTypes": ["Person"],
+                    "properties": ["email"],
+                }
+            ),
+            _record(
+                {
+                    "name": "k",
+                    "type": "RELATIONSHIP_KEY",
+                    "entityType": "RELATIONSHIP",
+                    "labelsOrTypes": ["KNOWS"],
+                    "properties": ["since"],
+                }
+            ),
+        ],
+        MagicMock(),
+        [],
+    )
+    assert neo4j_module.constraint_list() == [
+        {
+            "name": "u",
+            "type": "unique",
+            "entity": "node",
+            "labels": ["Person"],
+            "properties": ["email"],
+        },
+        {
+            "name": "k",
+            "type": "key",
+            "entity": "relationship",
+            "labels": ["KNOWS"],
+            "properties": ["since"],
+        },
+    ]
+    assert driver.execute_query.call_args.kwargs["routing_"] == RoutingControl.READ
+
+
+def test_constraint_get_and_exists(driver):
+    driver.execute_query.return_value = ([], MagicMock(), [])
+    assert neo4j_module.constraint_get("c") is None
+    assert neo4j_module.constraint_exists("c") is False
+    assert driver.execute_query.call_args.kwargs["parameters_"] == {"name": "c"}
+    assert "WHERE name = $name" in _cypher(driver)
+
+    driver.execute_query.return_value = (
+        [
+            _record(
+                {
+                    "name": "c",
+                    "type": "NODE_PROPERTY_EXISTENCE",
+                    "entityType": "NODE",
+                    "labelsOrTypes": ["P"],
+                    "properties": ["x"],
+                }
+            )
+        ],
+        MagicMock(),
+        [],
+    )
+    assert neo4j_module.constraint_get("c")["type"] == "not_null"
+    assert neo4j_module.constraint_exists("c") is True
+
+
+@pytest.mark.parametrize("func", ("constraint_get", "index_get"))
+def test_get_requires_name(driver, func):
+    with pytest.raises(SaltInvocationError, match="name is required"):
+        getattr(neo4j_module, func)("")
+
+
+@pytest.mark.parametrize(
+    "kwargs,expected",
+    (
+        ({}, "CREATE RANGE INDEX `i` IF NOT EXISTS FOR (e:`Person`) ON (e.`name`)"),
+        (
+            {"properties": ["a", "b"]},
+            "CREATE RANGE INDEX `i` IF NOT EXISTS FOR (e:`Person`) ON (e.`a`, e.`b`)",
+        ),
+        ({"type": "text"}, "CREATE TEXT INDEX `i` IF NOT EXISTS FOR (e:`Person`) ON (e.`name`)"),
+        (
+            {"type": "point", "entity": "relationship", "label": "LIVES"},
+            "CREATE POINT INDEX `i` IF NOT EXISTS FOR ()-[e:`LIVES`]-() ON (e.`name`)",
+        ),
+    ),
+)
+def test_index_create(driver, kwargs, expected):
+    args = {"name": "i", "label": "Person", "properties": "name"}
+    args.update(kwargs)
+    assert neo4j_module.index_create(**args) is True
+    assert _cypher(driver) == expected
+
+
+@pytest.mark.parametrize(
+    "kwargs,match",
+    (
+        ({"type": "fulltext"}, "'type' must be one of"),
+        ({"type": "text", "properties": ["a", "b"]}, "exactly one property"),
+        ({"properties": None}, "'properties' must be"),
+    ),
+)
+def test_index_create_invalid(driver, kwargs, match):
+    args = {"name": "i", "label": "Person", "properties": "name"}
+    args.update(kwargs)
+    with pytest.raises(SaltInvocationError, match=match):
+        neo4j_module.index_create(**args)
+    driver.execute_query.assert_not_called()
+
+
+def test_index_drop(driver):
+    assert neo4j_module.index_drop("i") is True
+    assert _cypher(driver) == "DROP INDEX `i` IF EXISTS"
+
+
+def test_index_list_normalizes(driver):
+    driver.execute_query.return_value = (
+        [
+            _record(
+                {
+                    "name": "i",
+                    "type": "RANGE",
+                    "entityType": "NODE",
+                    "labelsOrTypes": ["Person"],
+                    "properties": ["name"],
+                    "state": "ONLINE",
+                    "owningConstraint": None,
+                }
+            )
+        ],
+        MagicMock(),
+        [],
+    )
+    assert neo4j_module.index_list() == [
+        {
+            "name": "i",
+            "type": "range",
+            "entity": "node",
+            "labels": ["Person"],
+            "properties": ["name"],
+            "state": "ONLINE",
+            "constraint": None,
+        }
+    ]
+    assert neo4j_module.index_exists("i") is True
+
+
+def test_schema_functions_forward_connection_args(driver):
+    neo4j_module.constraint_drop("c", uri="bolt://other:7687", database="graph")
+    driver.factory.assert_called_once_with("bolt://other:7687", auth=None)
+    assert driver.execute_query.call_args.kwargs["database_"] == "graph"

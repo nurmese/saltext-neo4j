@@ -124,6 +124,37 @@ def _to_native(value):
     return str(value)
 
 
+def _format_error(err):
+    """
+    Render a driver error as ``<neo4j code>: <message>`` when the server
+    provided both, which avoids the verbose GQL status details.
+    """
+    if isinstance(err, Neo4jError):
+        code = getattr(err, "code", None)
+        message = getattr(err, "message", None)
+        if code and message:
+            return f"{code}: {message}"
+    return str(err)
+
+
+def _run(cypher, params=None, read_only=False, **connection):
+    """
+    Run a query and return the records as a list of serializable dictionaries.
+    ``connection`` is passed to :py:func:`_get_config`.
+    """
+    with _connect(**connection) as (driver, config):
+        try:
+            records, _, _ = driver.execute_query(
+                cypher,
+                parameters_=params,
+                database_=config["database"],
+                routing_=RoutingControl.READ if read_only else RoutingControl.WRITE,
+            )
+        except (DriverError, Neo4jError, OSError) as err:
+            raise CommandExecutionError(f"Neo4j query failed: {_format_error(err)}") from err
+    return [_to_native(record.data()) for record in records]
+
+
 def ping(profile=None, uri=None, user=None, password=None):
     """
     Check whether the Neo4j server is reachable and the credentials are valid.
@@ -153,7 +184,7 @@ def ping(profile=None, uri=None, user=None, password=None):
         try:
             driver.verify_connectivity()
         except (DriverError, Neo4jError, OSError) as err:
-            log.debug("Neo4j ping failed: %s", err)
+            log.debug("Neo4j ping failed: %s", _format_error(err))
             return False
     return True
 
@@ -209,17 +240,420 @@ def query(
     if params is not None and not isinstance(params, dict):
         raise SaltInvocationError("'params' must be a dictionary")
 
-    with _connect(profile=profile, uri=uri, user=user, password=password, database=database) as (
-        driver,
-        config,
-    ):
-        try:
-            records, _, _ = driver.execute_query(
-                cypher,
-                parameters_=params,
-                database_=config["database"],
-                routing_=RoutingControl.READ if read_only else RoutingControl.WRITE,
-            )
-        except (DriverError, Neo4jError, OSError) as err:
-            raise CommandExecutionError(f"Neo4j query failed: {err}") from err
-    return [_to_native(record.data()) for record in records]
+    return _run(
+        cypher,
+        params=params,
+        read_only=read_only,
+        profile=profile,
+        uri=uri,
+        user=user,
+        password=password,
+        database=database,
+    )
+
+
+# Schema management (constraints and indexes)
+#
+# Names, labels and property keys cannot be passed as query parameters in
+# schema commands, so they are validated and escaped as identifiers instead.
+
+_CONSTRAINT_TYPES = {
+    "UNIQUENESS": "unique",
+    "NODE_KEY": "key",
+    "RELATIONSHIP_KEY": "key",
+    "NODE_PROPERTY_EXISTENCE": "not_null",
+    "RELATIONSHIP_PROPERTY_EXISTENCE": "not_null",
+}
+_INDEX_TYPES = ("range", "text", "point")
+
+
+def _quote(identifier, what):
+    """
+    Validate a Cypher identifier and return it escaped with backticks.
+    """
+    if not isinstance(identifier, str) or not identifier or "\x00" in identifier:
+        raise SaltInvocationError(f"'{what}' must be a non-empty string")
+    return "`" + identifier.replace("`", "``") + "`"
+
+
+def _property_list(properties):
+    if isinstance(properties, str):
+        properties = [properties]
+    if not isinstance(properties, (list, tuple)) or not properties:
+        raise SaltInvocationError("'properties' must be a property name or a list of them")
+    return list(properties)
+
+
+def _schema_target(entity, label, properties):
+    """
+    Return the ``(pattern, property expression)`` pair used in schema commands.
+    """
+    quoted_label = _quote(label, "label")
+    if entity == "node":
+        pattern = f"(e:{quoted_label})"
+    elif entity == "relationship":
+        pattern = f"()-[e:{quoted_label}]-()"
+    else:
+        raise SaltInvocationError("'entity' must be either 'node' or 'relationship'")
+    props = ", ".join(f"e.{_quote(prop, 'properties')}" for prop in properties)
+    return pattern, props
+
+
+def _normalize_constraint(row):
+    return {
+        "name": row["name"],
+        "type": _CONSTRAINT_TYPES.get(row["type"], str(row["type"]).lower()),
+        "entity": str(row["entityType"]).lower(),
+        "labels": row["labelsOrTypes"],
+        "properties": row["properties"],
+    }
+
+
+def _normalize_index(row):
+    return {
+        "name": row["name"],
+        "type": str(row["type"]).lower(),
+        "entity": str(row["entityType"]).lower(),
+        "labels": row["labelsOrTypes"],
+        "properties": row["properties"],
+        "state": row["state"],
+        "constraint": row["owningConstraint"],
+    }
+
+
+_SHOW_CONSTRAINTS = "SHOW CONSTRAINTS YIELD name, type, entityType, labelsOrTypes, properties"
+_SHOW_INDEXES = (
+    "SHOW INDEXES YIELD name, type, entityType, labelsOrTypes, properties, state, owningConstraint"
+)
+
+
+def constraint_list(profile=None, uri=None, user=None, password=None, database=None):
+    """
+    List all constraints of the database.
+
+    Each constraint is a dictionary with the keys ``name``, ``type``
+    (``unique``, ``key``, ``not_null`` or the lowercase server type), ``entity``
+    (``node`` or ``relationship``), ``labels`` and ``properties``.
+
+    The connection arguments (``profile``, ``uri``, ``user``, ``password``,
+    ``database``) are described in :py:func:`neo4j.query <saltext.neo4j.modules.neo4j_mod.query>`.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt '*' neo4j.constraint_list
+    """
+    rows = _run(
+        _SHOW_CONSTRAINTS,
+        read_only=True,
+        profile=profile,
+        uri=uri,
+        user=user,
+        password=password,
+        database=database,
+    )
+    return [_normalize_constraint(row) for row in rows]
+
+
+def constraint_get(name, profile=None, uri=None, user=None, password=None, database=None):
+    """
+    Return the constraint with the given name as a dictionary, or ``None``
+    if it does not exist. See :py:func:`constraint_list` for the format.
+
+    name
+        The name of the constraint.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt '*' neo4j.constraint_get person_name_unique
+    """
+    if not name or not isinstance(name, str):
+        raise SaltInvocationError("A constraint name is required")
+    rows = _run(
+        f"{_SHOW_CONSTRAINTS} WHERE name = $name",
+        params={"name": name},
+        read_only=True,
+        profile=profile,
+        uri=uri,
+        user=user,
+        password=password,
+        database=database,
+    )
+    return _normalize_constraint(rows[0]) if rows else None
+
+
+def constraint_exists(name, profile=None, uri=None, user=None, password=None, database=None):
+    """
+    Check whether a constraint with the given name exists.
+
+    name
+        The name of the constraint.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt '*' neo4j.constraint_exists person_name_unique
+    """
+    return (
+        constraint_get(
+            name, profile=profile, uri=uri, user=user, password=password, database=database
+        )
+        is not None
+    )
+
+
+def constraint_create(
+    name,
+    label,
+    properties,
+    type="unique",  # pylint: disable=redefined-builtin
+    entity="node",
+    profile=None,
+    uri=None,
+    user=None,
+    password=None,
+    database=None,
+):
+    """
+    Create a constraint if no constraint with that name exists yet.
+
+    This does not check that an existing constraint has the same definition.
+    Use :py:func:`constraint_get` for that.
+
+    name
+        The name of the constraint.
+
+    label
+        The node label, or the relationship type when ``entity`` is ``relationship``.
+
+    properties
+        A property name or a list of property names.
+
+    type
+        One of ``unique``, ``key`` (node/relationship key) or ``not_null``
+        (property existence). Defaults to ``unique``.
+
+        .. note::
+            ``key`` and ``not_null`` constraints require Neo4j Enterprise Edition.
+
+    entity
+        Either ``node`` (the default) or ``relationship``.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt '*' neo4j.constraint_create person_email_unique Person email
+        salt '*' neo4j.constraint_create person_key Person '[first, last]' type=key
+    """
+    props = _property_list(properties)
+    pattern, expr = _schema_target(entity, label, props)
+    if type == "unique":
+        requirement = f"({expr}) IS UNIQUE"
+    elif type == "key":
+        requirement = f"({expr}) IS {entity.upper()} KEY"
+    elif type == "not_null":
+        if len(props) != 1:
+            raise SaltInvocationError("A 'not_null' constraint takes exactly one property")
+        requirement = f"{expr} IS NOT NULL"
+    else:
+        raise SaltInvocationError("'type' must be one of 'unique', 'key' or 'not_null'")
+    _run(
+        f"CREATE CONSTRAINT {_quote(name, 'name')} IF NOT EXISTS FOR {pattern} REQUIRE {requirement}",
+        profile=profile,
+        uri=uri,
+        user=user,
+        password=password,
+        database=database,
+    )
+    return True
+
+
+def constraint_drop(name, profile=None, uri=None, user=None, password=None, database=None):
+    """
+    Drop a constraint if it exists.
+
+    name
+        The name of the constraint.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt '*' neo4j.constraint_drop person_email_unique
+    """
+    _run(
+        f"DROP CONSTRAINT {_quote(name, 'name')} IF EXISTS",
+        profile=profile,
+        uri=uri,
+        user=user,
+        password=password,
+        database=database,
+    )
+    return True
+
+
+def index_list(profile=None, uri=None, user=None, password=None, database=None):
+    """
+    List all indexes of the database, including the ones backing constraints.
+
+    Each index is a dictionary with the keys ``name``, ``type`` (e.g. ``range``,
+    ``text``, ``point``, ``lookup``), ``entity`` (``node`` or ``relationship``),
+    ``labels``, ``properties``, ``state`` and ``constraint`` (the name of the
+    constraint owning the index, or ``None``).
+
+    The connection arguments (``profile``, ``uri``, ``user``, ``password``,
+    ``database``) are described in :py:func:`neo4j.query <saltext.neo4j.modules.neo4j_mod.query>`.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt '*' neo4j.index_list
+    """
+    rows = _run(
+        _SHOW_INDEXES,
+        read_only=True,
+        profile=profile,
+        uri=uri,
+        user=user,
+        password=password,
+        database=database,
+    )
+    return [_normalize_index(row) for row in rows]
+
+
+def index_get(name, profile=None, uri=None, user=None, password=None, database=None):
+    """
+    Return the index with the given name as a dictionary, or ``None``
+    if it does not exist. See :py:func:`index_list` for the format.
+
+    name
+        The name of the index.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt '*' neo4j.index_get person_name
+    """
+    if not name or not isinstance(name, str):
+        raise SaltInvocationError("An index name is required")
+    rows = _run(
+        f"{_SHOW_INDEXES} WHERE name = $name",
+        params={"name": name},
+        read_only=True,
+        profile=profile,
+        uri=uri,
+        user=user,
+        password=password,
+        database=database,
+    )
+    return _normalize_index(rows[0]) if rows else None
+
+
+def index_exists(name, profile=None, uri=None, user=None, password=None, database=None):
+    """
+    Check whether an index with the given name exists.
+
+    name
+        The name of the index.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt '*' neo4j.index_exists person_name
+    """
+    return (
+        index_get(name, profile=profile, uri=uri, user=user, password=password, database=database)
+        is not None
+    )
+
+
+def index_create(
+    name,
+    label,
+    properties,
+    type="range",  # pylint: disable=redefined-builtin
+    entity="node",
+    profile=None,
+    uri=None,
+    user=None,
+    password=None,
+    database=None,
+):
+    """
+    Create an index if no index with that name exists yet.
+
+    This does not check that an existing index has the same definition.
+    Use :py:func:`index_get` for that.
+
+    name
+        The name of the index.
+
+    label
+        The node label, or the relationship type when ``entity`` is ``relationship``.
+
+    properties
+        A property name or a list of property names. ``text`` and ``point``
+        indexes take exactly one property.
+
+    type
+        One of ``range`` (the default), ``text`` or ``point``.
+
+    entity
+        Either ``node`` (the default) or ``relationship``.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt '*' neo4j.index_create person_name Person name
+        salt '*' neo4j.index_create person_bio Person bio type=text
+    """
+    if type not in _INDEX_TYPES:
+        raise SaltInvocationError(f"'type' must be one of {', '.join(_INDEX_TYPES)}")
+    props = _property_list(properties)
+    if type != "range" and len(props) != 1:
+        raise SaltInvocationError(f"A '{type}' index takes exactly one property")
+    pattern, expr = _schema_target(entity, label, props)
+    _run(
+        f"CREATE {type.upper()} INDEX {_quote(name, 'name')} IF NOT EXISTS "
+        f"FOR {pattern} ON ({expr})",
+        profile=profile,
+        uri=uri,
+        user=user,
+        password=password,
+        database=database,
+    )
+    return True
+
+
+def index_drop(name, profile=None, uri=None, user=None, password=None, database=None):
+    """
+    Drop an index if it exists. Indexes that back a constraint cannot be
+    dropped on their own, drop the constraint instead.
+
+    name
+        The name of the index.
+
+    CLI Example:
+
+    .. code-block:: bash
+
+        salt '*' neo4j.index_drop person_name
+    """
+    _run(
+        f"DROP INDEX {_quote(name, 'name')} IF EXISTS",
+        profile=profile,
+        uri=uri,
+        user=user,
+        password=password,
+        database=database,
+    )
+    return True
